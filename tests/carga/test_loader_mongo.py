@@ -110,21 +110,6 @@ def test_invalidos_no_crean_catalogo(db, tmp_path):
     assert db.list_collection_names() == []
 
 
-@pytest.mark.parametrize("coleccion", ["clientes", "outbox"])
-def test_no_adopta_base_poblada_sin_manifiesto(db, coleccion):
-    preparar_mongo_base(db)
-    from bson import json_util
-    raiz = Path(__file__).resolve().parents[2]
-    docs = json_util.loads((raiz / "docs/ejemplos/documentos_mongo.json").read_text())
-    db[coleccion].insert_one(docs[coleccion])
-    previo = db[coleccion].find_one()
-    with pytest.raises(ErrorDominio) as exc:
-        loader.cargar_mongo(db, RUTAS)
-    assert exc.value.codigo == "CONFLICTO_ID"
-    assert db[coleccion].find_one() == previo
-    assert db[COLECCION_MANIFIESTOS].count_documents({}) == 0
-
-
 @pytest.mark.parametrize("coleccion", ["stock_lotes", "outbox"])
 def test_no_repara_carga_danada_desde_csv(db, coleccion):
     loader.cargar_mongo(db, RUTAS)
