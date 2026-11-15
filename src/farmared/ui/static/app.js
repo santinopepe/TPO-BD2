@@ -4,13 +4,7 @@ const $$ = (selector) => [...document.querySelectorAll(selector)];
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const number = (value) => Number(value ?? 0).toLocaleString('es-AR');
 const pretty = (value) => JSON.stringify(value, null, 2);
-const state = {config:null, status:null, selected:'q01', mode:'saved', format:'table', rows:null, busy:false, collection:null, page:0, documents:null, detail:'documents', documentRequest:0, statusBusy:false,syncBusy:false};
-const examples = {
-  mongo: pretty({coleccion:'productos', filtro:{activo:true}, orden:{nombre:1}}),
-  neo4j:'MATCH (c:Cliente)\nRETURN c.id AS id, c.nombre AS nombre,\n       c.apellido AS apellido\nORDER BY apellido\nLIMIT 100'
-};
-const editors = {...examples};
-let currentEngine = 'mongo';
+const state = {config:null, status:null, selected:'q01', format:'table', rows:null, busy:false, collection:null, page:0, documents:null, detail:'documents', documentRequest:0, statusBusy:false,syncBusy:false};
 let toastTimer;
 function toast(message) { $('#toast').textContent=message; $('#toast').classList.remove('hidden'); clearTimeout(toastTimer); toastTimer=setTimeout(()=>$('#toast').classList.add('hidden'), 3500); }
 function empty(title, text, icon='▤') { return `<div class="empty-state"><span class="empty-icon">${icon}</span><h3>${esc(title)}</h3><p>${esc(text)}</p></div>`; }
@@ -48,7 +42,6 @@ function renderQueryList() {
   $('#query-list').innerHTML=entries.length ? entries.map(q=>`<button class="query-item ${q.id===state.selected?'active':''}" data-query="${q.id}" data-engine="${q.motor}" title="${esc(q.titulo)} · ${q.motor==='mongo'?'MongoDB':'Neo4j'}"><span class="query-code">${q.id.toUpperCase()}</span><span class="query-item-name">${esc(q.titulo)}</span><span class="query-engine"></span></button>`).join('') : '<p class="notice">Sin coincidencias.</p>';
 }
 function selectQuery(id) {
-  const mode=state.mode;
   state.selected=id;
   const q=state.config.consultas.find(q=>q.id===id);
   $('#saved-select').value=id;
@@ -59,59 +52,42 @@ function selectQuery(id) {
   $('#parameter-label').textContent=q.parametro==='id_cliente'?'ID del cliente':'ID de la sucursal';
   $('#query-parameter').classList.toggle('hidden', !q.parametro);
   $('#saved-write').classList.toggle('hidden', !q.escritura);
-  $('#saved-payload').value=q.escritura?q.texto:'';
-  if(mode==='custom') loadAssociated();
-  setMode(mode, false); renderQueryList(); navigate('consultas');
+  $('#saved-payload').value=q.escritura?pretty(q.parametros):'';
+  updateEngine(); renderQueryList(); navigate('consultas');
 }
 function updateEngine() {
-  const engine=state.mode==='saved'? state.config.consultas.find(q=>q.id===state.selected).motor:$('#engine').value;
+  const engine=state.config.consultas.find(q=>q.id===state.selected).motor;
   $('#engine-label').textContent=engine==='mongo'?'MongoDB':'Neo4j';
   $('#engine-label').classList.toggle('neo4j',engine==='neo4j');
-  $('#cypher-parameters').classList.toggle('hidden',engine!=='neo4j');
-  $('#editor-help').textContent=engine==='mongo'?'JSON: filtro, pipeline u operacion.':'Cypher de lectura o escritura; parámetros con $nombre.';
   updateAccess();
 }
-function loadAssociated() {
-  const q=state.config.consultas.find(q=>q.id===state.selected);
-  editors[currentEngine]=$('#query-text').value;
-  currentEngine=q.motor; $('#engine').value=q.motor;
-  $('#query-text').value=q.escritura?$('#saved-payload').value:q.texto;
-  $('#parameters').value=pretty(q.parametro?{[q.parametro]:$('#parameter-value').value.trim()}:q.parametros);
-  $('#example-kind').value='associated';
-  $('#example-kind option[value=associated]').textContent=`${q.id.toUpperCase()} · Consulta seleccionada`;
-  updateLines();
-}
 function updateAccess() {
-  let writing=false;
-  if(state.mode==='saved') writing=state.config.consultas.find(q=>q.id===state.selected).escritura;
-  else if($('#engine').value==='mongo') { try { const q=JSON.parse($('#query-text').value); writing=!!q.operacion && !['find','aggregate'].includes(q.operacion); } catch {} }
-  else writing=/\b(CREATE|MERGE|SET|DELETE|REMOVE|FOREACH)\b/i.test($('#query-text').value);
+  const writing=state.config.consultas.find(q=>q.id===state.selected).escritura;
   $('#query-access').textContent=writing?'◈ Escritura':'◈ Lectura';
   $('#query-access').classList.toggle('writing',writing);
   $('#write-note').classList.toggle('hidden',!writing);
 }
-function setMode(mode, associated=true) {
-  if(mode==='custom' && state.mode==='saved' && associated) loadAssociated();
-  state.mode=mode;
-  $$('[data-mode]').forEach(button=>button.classList.toggle('selected',button.dataset.mode===mode));
-  $('#saved-query').classList.toggle('hidden',mode!=='saved');
-  $('#custom-query').classList.toggle('hidden',mode!=='custom');
-  updateEngine();
-}
-function updateLines() { $('#line-numbers').textContent=Array.from({length:$('#query-text').value.split('\n').length},(_,i)=>i+1).join('\n'); }
 function renderResults() {
   if(state.rows===null) return;
   $('#results').innerHTML=state.format==='json'?jsonView(state.rows):table(state.rows);
 }
 async function runQuery() {
   if(state.busy || !state.config) return;
-  const data={limite:Number($('#limit').value)};
+  const data={consulta:state.selected,limite:Number($('#limit').value),parametros:{}};
   try {
-    if(state.mode==='saved') { const q=state.config.consultas.find(q=>q.id===state.selected); if(q.escritura) { JSON.parse($('#saved-payload').value); data.motor='mongo'; data.texto=$('#saved-payload').value; } else data.consulta=state.selected; if(q.parametro) { const value=$('#parameter-value').value.trim(); if(!value) { $('#parameter-value').focus(); throw new Error('Completá el identificador para ejecutar esta consulta.'); } data.parametros={[q.parametro]:value}; } }
-    else { data.motor=$('#engine').value; data.texto=$('#query-text').value; if(data.motor==='neo4j') data.parametros=JSON.parse($('#parameters').value); else JSON.parse(data.texto); }
+    const q=state.config.consultas.find(q=>q.id===state.selected);
+    if(q.escritura) {
+      data.parametros=JSON.parse($('#saved-payload').value);
+      if(data.parametros===null || Array.isArray(data.parametros) || typeof data.parametros!=='object') throw new Error('Los datos de la operación deben ser un objeto JSON.');
+    }
+    if(q.parametro) {
+      const value=$('#parameter-value').value.trim();
+      if(!value) { $('#parameter-value').focus(); throw new Error('Completá el identificador para ejecutar esta consulta.'); }
+      data.parametros={[q.parametro]:value};
+    }
   } catch(error) { $('#query-error').textContent=error instanceof SyntaxError?'El JSON no es válido. Revisá las comillas, llaves y comas.':error.message; $('#query-error').classList.remove('hidden'); return; }
-  const resultName=data.consulta || (data.motor==='mongo'?JSON.parse(data.texto).operacion:null) || data.motor;
-  $('#results-heading').textContent=`Resultados de ${/^q\d+$/.test(resultName)?resultName.toUpperCase():resultName==='mongo'?'MongoDB':resultName==='neo4j'?'Neo4j':resultName}`;
+  const resultName=data.consulta;
+  $('#results-heading').textContent=`Resultados de ${resultName.toUpperCase()}`;
   state.busy=true; state.rows=null; $('#run-query').disabled=true; $('#run-query').textContent='Ejecutando…'; $('#export').disabled=true;
   $('#query-error').classList.add('hidden'); $('#results').innerHTML=loading(); $('#result-count').textContent='…'; $('#result-duration').textContent='';
   $('#result-footer').classList.remove('warning');
@@ -122,9 +98,7 @@ async function runQuery() {
     $('#result-count').textContent=`${number(result.cantidad)} ${result.cantidad===1?'fila':'filas'}`;
     $('#result-duration').textContent=`${number(result.duracion_ms)} ms`;
     $('#export').disabled=false;
-    const changeLabels={insertados:'insertados',modificados:'modificados',eliminados:'eliminados',coincidencias:'coincidencias',nodes_created:'nodos creados',nodes_deleted:'nodos eliminados',relationships_created:'relaciones creadas',relationships_deleted:'relaciones eliminadas',properties_set:'propiedades actualizadas',labels_added:'etiquetas agregadas',labels_removed:'etiquetas eliminadas'};
-    const changes=Object.entries(result.cambios || {}).filter(([key,value])=>typeof value==='number' && changeLabels[key]).map(([key,value])=>`${number(value)} ${changeLabels[key]}`).join(' · ');
-    $('#result-footer').innerHTML=`<span>${changes?esc(changes)+' · ':''}${result.truncado?`Se muestran las primeras ${number(result.cantidad)} filas. Aumentá el límite o ajustá el filtro.`:'Consulta completada.'}</span><span>${result.escritura?'Escritura ejecutada':'Lectura'}</span>`;
+    $('#result-footer').innerHTML=`<span>${result.truncado?`Se muestran las primeras ${number(result.cantidad)} filas. Aumentá el límite para ver más resultados.`:'Consulta completada.'}</span><span>${result.escritura?'Operación de negocio ejecutada':'Lectura'}</span>`;
     $('#result-footer').classList.toggle('warning',result.truncado);
     renderResults();
     if(result.escritura) refreshStatus();
@@ -154,7 +128,7 @@ async function refreshStatus() {
   catch(error) { toast(error.message); $('#mongo-badge').textContent='○ Sin conexión'; $('#neo4j-badge').textContent='○ Sin conexión'; $('#collections-list').innerHTML=`<p class="notice">${esc(error.message)}</p>`; }
   finally { state.statusBusy=false; $('#refresh').classList.remove('busy'); $('#refresh').disabled=false; }
 }
-function selectCollection(name) { state.collection=name; state.page=0; state.detail='documents'; state.documents=null; $('#collection-title').textContent=name; $('#query-collection').disabled=false; $$('[data-collection]').forEach(button=>button.classList.toggle('active',button.dataset.collection===name)); loadDocuments(); }
+function selectCollection(name) { state.collection=name; state.page=0; state.detail='documents'; state.documents=null; $('#collection-title').textContent=name; $$('[data-collection]').forEach(button=>button.classList.toggle('active',button.dataset.collection===name)); loadDocuments(); }
 async function loadDocuments() {
   if(!state.collection) return;
   const request=++state.documentRequest;
@@ -176,28 +150,7 @@ function initEvents() {
   $('#query-search').addEventListener('input',renderQueryList);
   $('#query-list').addEventListener('click',event=>{ const button=event.target.closest('[data-query]'); if(button) selectQuery(button.dataset.query); });
   $('#saved-select').addEventListener('change',event=>selectQuery(event.target.value));
-  $$('[data-mode]').forEach(button=>button.addEventListener('click',()=>setMode(button.dataset.mode)));
   $$('[data-format]').forEach(button=>button.addEventListener('click',()=>{ state.format=button.dataset.format; $$('[data-format]').forEach(b=>b.classList.toggle('selected',b===button)); renderResults(); }));
-  $('#engine').addEventListener('change',()=>{ editors[currentEngine]=$('#query-text').value; currentEngine=$('#engine').value; $('#query-text').value=editors[currentEngine]; updateLines(); updateEngine(); });
-  $('#query-text').addEventListener('input',()=>{updateLines();updateAccess();});
-  $('#query-text').addEventListener('scroll',()=>{ $('#line-numbers').scrollTop=$('#query-text').scrollTop; });
-  $('#query-text').addEventListener('keydown',event=>{ if(event.key==='Tab') { event.preventDefault(); const el=event.target; const start=el.selectionStart,end=el.selectionEnd; el.setRangeText('  ',start,end,'end'); updateLines(); } });
-  $('#load-example').addEventListener('click',()=>{
-    const kind=$('#example-kind').value;
-    if(kind==='associated') loadAssociated();
-    else {
-      const samples=currentEngine==='mongo'?{
-        read:examples.mongo,
-        insert:pretty({coleccion:'pruebas_ui',operacion:'insertOne',documento:{_id:'UI-001',nombre:'Ejemplo',activo:true}}),
-        update:pretty({coleccion:'pruebas_ui',operacion:'updateOne',filtro:{_id:'UI-001'},actualizacion:{$set:{nombre:'Actualizado'}}}),
-        delete:pretty({coleccion:'pruebas_ui',operacion:'deleteOne',filtro:{_id:'UI-001'}})
-      }:{read:examples.neo4j,insert:'CREATE (n:PruebaUI {id: $id, nombre: $nombre})\nRETURN n',update:'MATCH (n:PruebaUI {id: $id})\nSET n.nombre = $nombre\nRETURN n',delete:'MATCH (n:PruebaUI {id: $id})\nDETACH DELETE n'};
-      $('#query-text').value=samples[kind];
-      $('#parameters').value=currentEngine==='neo4j'?pretty({id:'UI-001',nombre:'Ejemplo'}):'{}';
-    }
-    updateLines();updateEngine();
-  });
-  $('#saved-payload').addEventListener('input',updateAccess);
   $('#run-query').addEventListener('click',runQuery);
   document.addEventListener('keydown',event=>{ if(event.key==='Enter' && (event.metaKey || event.ctrlKey) && !$('#page-consultas').classList.contains('hidden') && !$('#document-dialog').open) { event.preventDefault(); runQuery(); } });
   $('#refresh').addEventListener('click',refreshStatus);
@@ -205,7 +158,6 @@ function initEvents() {
   $('#collections-list').addEventListener('click',event=>{ const button=event.target.closest('[data-collection]'); if(button) selectCollection(button.dataset.collection); });
   $$('[data-detail]').forEach(button=>button.addEventListener('click',()=>{ state.detail=button.dataset.detail; renderDocuments(); }));
   $('#previous').addEventListener('click',()=>{ state.page--;loadDocuments(); }); $('#next').addEventListener('click',()=>{ state.page++;loadDocuments(); });
-  $('#query-collection').addEventListener('click',()=>{ $('#engine').value='mongo'; currentEngine='mongo'; $('#query-text').value=pretty({coleccion:state.collection,filtro:{}}); updateLines(); setMode('custom',false); navigate('consultas'); });
   $('#results').addEventListener('click',event=>inspect(event,state.rows));
   $('#collection-results').addEventListener('click',event=>inspect(event,state.detail==='indexes'?state.documents?.indices:state.documents?.resultados));
   $('#close-document').addEventListener('click',()=>$('#document-dialog').close());
@@ -215,7 +167,7 @@ async function init() {
     state.config=await api('/api/config');
     for(const id of ['base-sidebar','base-footer','collection-base','csv-base','csv-destination']) $(`#${id}`).textContent=state.config.base;
     $('#saved-select').innerHTML=state.config.consultas.map(q=>`<option value="${q.id}">${q.id.toUpperCase()} · ${esc(q.titulo)}</option>`).join('');
-    $('#query-text').value=examples.mongo; updateLines(); initEvents(); initCsv(); selectQuery('q01');
+    initEvents(); initCsv(); selectQuery('q01');
     refreshStatus();
   } catch(error) { $('#query-error').textContent=error.message; $('#query-error').classList.remove('hidden'); $('#run-query').disabled=true; }
 }
