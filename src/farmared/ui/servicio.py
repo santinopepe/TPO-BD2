@@ -9,7 +9,7 @@ from threading import RLock
 from pathlib import Path
 
 from bson import json_util
-from neo4j import READ_ACCESS, WRITE_ACCESS
+from neo4j import READ_ACCESS
 from neo4j.exceptions import DriverError, Neo4jError
 from pymongo import timeout
 from pymongo.errors import PyMongoError
@@ -63,15 +63,9 @@ def serializable(valor):
     return json.loads(json_util.dumps(valor))
 
 
-def _validar_lectura_mongo(valor):
-    if isinstance(valor, dict):
-        for clave, contenido in valor.items():
-            if clave in {"$out", "$merge", "$where", "$function", "$accumulator"}:
-                invalido(f"{clave} no está habilitado en la consola de lectura.")
-            _validar_lectura_mongo(contenido)
-    elif isinstance(valor, list):
-        for contenido in valor:
-            _validar_lectura_mongo(contenido)
+def _validar_parametros(parametros, permitidos):
+    if set(parametros) - permitidos:
+        invalido("La consulta recibió parámetros no permitidos.")
 
 
 class Consola:
@@ -133,81 +127,22 @@ class Consola:
         relaciones = self._cypher("MATCH ()-[r]->() RETURN type(r) AS tipo, count(*) AS cantidad ORDER BY tipo", {}, 100)
         return {"estado": "listo", "etiquetas": filas, "relaciones": relaciones}
 
-    def _cypher_libre(self, consulta, parametros, limite):
-        with obtener_neo4j(self.config) as driver:
-            with driver.session(default_access_mode=WRITE_ACCESS) as session:
-                with session.begin_transaction(timeout=self.config.db_timeout_ms / 1000) as tx:
-                    plan = tx.run("EXPLAIN " + consulta, parametros).consume()
-                    if plan.query_type not in {"r", "w", "rw"}:
-                        invalido("Usá consultas de lectura o escritura de datos Cypher.")
-                    resultado = tx.run(consulta, parametros)
-                    filas = [r.data() for r in islice(resultado, limite + 1)]
-                    resumen = resultado.consume()
-                    escritura = plan.query_type != "r"
-                    cambios = {k: v for k, v in vars(resumen.counters).items()
-                               if not k.startswith("_") and v}
-                    tx.commit()
-                    return filas or ([cambios] if escritura else []), escritura, cambios
-
-    def _escritura_mongo(self, db, consulta):
-        operacion = consulta.get("operacion")
-        if operacion in {"q13", "q14", "q15"}:
-            modulo = import_module(f"farmared.consultas.{operacion}")
-            reloj = SystemClock()
-            if operacion == "q13":
-                accion = consulta.get("accion")
-                if accion == "alta":
-                    resultado = modulo.q13_alta(db, consulta.get("datos"), clock=reloj)
-                elif accion == "modificar":
-                    resultado = modulo.q13_modificar(db, consulta.get("id_cliente"), consulta.get("datos"), clock=reloj)
-                elif accion == "baja":
-                    resultado = modulo.q13_baja(db, consulta.get("id_cliente"), clock=reloj)
-                else:
-                    invalido("Q13 admite accion: alta, modificar o baja.")
-            elif operacion == "q14":
-                resultado = modulo.q14_registrar_venta(db, consulta.get("pedido"), reloj)
+    def _servicio_mongo(self, db, codigo, parametros):
+        modulo = import_module(f"farmared.consultas.{codigo}")
+        reloj = SystemClock()
+        if codigo == "q13":
+            accion = parametros["accion"]
+            if accion == "alta":
+                resultado = modulo.q13_alta(db, parametros.get("datos"), clock=reloj)
+            elif accion == "modificar":
+                resultado = modulo.q13_modificar(db, parametros.get("id_cliente"), parametros.get("datos"), clock=reloj)
             else:
-                resultado = modulo.q15_actualizar_stock(db, consulta.get("id_venta"), reloj)
-            return {**resultado, "proyeccion": "pendiente_sync" if resultado["eventos"] else "no_comprobada"}
-        nombre = consulta.get("coleccion")
-        if not isinstance(nombre, str) or not nombre or nombre.startswith("system."):
-            invalido("Indicá una colección válida.")
-        coleccion = db[nombre]
-        if operacion == "insertOne":
-            documento = consulta.get("documento")
-            if not isinstance(documento, dict) or not documento:
-                invalido("documento debe ser un objeto JSON no vacío.")
-            return {"insertados": 1, "id_insertado": coleccion.insert_one(documento).inserted_id}
-        if operacion == "insertMany":
-            documentos = consulta.get("documentos")
-            if not isinstance(documentos, list) or not 1 <= len(documentos) <= 500 or not all(isinstance(d, dict) for d in documentos):
-                invalido("documentos debe contener entre 1 y 500 objetos JSON.")
-            resultado = coleccion.insert_many(documentos)
-            return {"insertados": len(resultado.inserted_ids), "ids_insertados": resultado.inserted_ids}
-        if operacion not in {"updateOne", "updateMany", "replaceOne", "deleteOne", "deleteMany"}:
-            invalido("Operación desconocida. Usá find, aggregate, insertOne, insertMany, updateOne, updateMany, replaceOne, deleteOne, deleteMany o q13–q15.")
-        filtro = consulta.get("filtro")
-        if not isinstance(filtro, dict):
-            invalido("Indicá filtro como objeto JSON; {} selecciona todos los documentos.")
-        if operacion.startswith("delete"):
-            metodo = coleccion.delete_one if operacion == "deleteOne" else coleccion.delete_many
-            return {"eliminados": metodo(filtro).deleted_count}
-        upsert = consulta.get("upsert", False)
-        if type(upsert) is not bool:
-            invalido("upsert debe ser true o false.")
-        if operacion == "replaceOne":
-            documento = consulta.get("documento")
-            if not isinstance(documento, dict):
-                invalido("documento debe ser un objeto JSON.")
-            resultado = coleccion.replace_one(filtro, documento, upsert=upsert)
+                resultado = modulo.q13_baja(db, parametros.get("id_cliente"), clock=reloj)
+        elif codigo == "q14":
+            resultado = modulo.q14_registrar_venta(db, parametros.get("pedido"), reloj)
         else:
-            cambios = consulta.get("actualizacion")
-            if not isinstance(cambios, (dict, list)) or not cambios:
-                invalido("actualizacion debe contener operadores como $set o un pipeline.")
-            metodo = coleccion.update_one if operacion == "updateOne" else coleccion.update_many
-            resultado = metodo(filtro, cambios, upsert=upsert)
-        return {"coincidencias": resultado.matched_count, "modificados": resultado.modified_count,
-                "id_upsert": resultado.upserted_id}
+            resultado = modulo.q15_actualizar_stock(db, parametros.get("id_venta"), reloj)
+        return {**resultado, "proyeccion": "pendiente_sync" if resultado["eventos"] else "no_comprobada"}
 
     def estado(self):
         def comprobar(funcion):
@@ -243,22 +178,26 @@ class Consola:
             return self._consulta(datos)
 
     def _consulta(self, datos):
+        if not isinstance(datos, dict) or set(datos) - {"consulta", "parametros", "limite"}:
+            invalido("Solo se admiten consultas del TPO con sus parámetros y límite.")
         limite = entero(datos.get("limite", 100), "Límite", 1, 500)
-        if not isinstance(datos.get("parametros", {}), dict):
+        parametros = datos.get("parametros", {})
+        if not isinstance(parametros, dict):
             invalido("Los parámetros deben ser un objeto JSON.")
         inicio = perf_counter()
         escritura, cambios = False, None
         codigo = datos.get("consulta")
-        if codigo:
-            entrada = next((q for q in CONSULTAS if q[0] == codigo), None)
-            if entrada is None:
-                invalido("Consulta predefinida desconocida.")
+        if not isinstance(codigo, str):
+            invalido("Seleccioná una consulta del TPO entre Q01 y Q15.")
+        entrada = next((q for q in CONSULTAS if q[0] == codigo), None)
+        if entrada is not None:
             _, _, _, motor, funcion, parametro = entrada
+            _validar_parametros(parametros, {parametro} if parametro and parametro != "reloj" else set())
             args = []
             if parametro == "reloj":
                 args.append(SystemClock())
             elif parametro:
-                valor = datos.get("parametros", {}).get(parametro)
+                valor = parametros.get(parametro)
                 if not isinstance(valor, str) or not valor.strip():
                     invalido(f"Completá {parametro}.")
                 args.append(valor)
@@ -273,67 +212,27 @@ class Consola:
             else:
                 with obtener_neo4j(self.config) as driver:
                     filas = consultar(driver, *args)
-        elif datos.get("motor") == "neo4j":
-            consulta = datos.get("texto", "")
-            parametros = datos.get("parametros", {})
-            if not isinstance(consulta, str) or not consulta.strip() or len(consulta) > 50000:
-                invalido("Ingresá una consulta Cypher de hasta 50000 caracteres.")
-            if not isinstance(parametros, dict):
-                invalido("Los parámetros deben ser un objeto JSON.")
-            # CALL puede invocar procedimientos con efectos externos al grafo.
-            import re
-            procedimiento = re.search(r"\bCALL\b(?!\s*(?:\{|\([^)]*\)\s*\{))", consulta, re.I)
-            if procedimiento or re.search(r"\b(LOAD|CSV|EXPLAIN|PROFILE)\b", consulta, re.I):
-                invalido("Los procedimientos CALL, LOAD CSV y planes no están habilitados. Sí se admiten subconsultas CALL { … } o CALL (variables) { … }.")
-            filas, escritura, cambios = self._cypher_libre(consulta, parametros, limite)
-        elif datos.get("motor") == "mongo":
-            texto = datos.get("texto", "")
-            if not isinstance(texto, str):
-                invalido("La consulta MongoDB debe ser JSON.")
-            try:
-                consulta = json_util.loads(texto)
-            except (ValueError, TypeError):
-                invalido("La consulta MongoDB no es JSON válido.")
-            if not isinstance(consulta, dict):
-                invalido("La consulta MongoDB debe ser un objeto JSON.")
-            _validar_lectura_mongo(consulta)
-            operacion = consulta.get("operacion", "aggregate" if "pipeline" in consulta else "find")
-            if operacion not in {"find", "aggregate"}:
-                db = self._mongo()
-                try:
-                    with timeout(self.config.db_timeout_ms / 1000):
-                        cambios = self._escritura_mongo(db, consulta)
-                    filas, escritura = [cambios], True
-                finally:
-                    db.client.close()
-                return {"resultados": filas, "cantidad": 1, "truncado": False, "escritura": True,
-                        "cambios": cambios, "duracion_ms": round((perf_counter() - inicio) * 1000, 1)}
-            nombre = consulta.get("coleccion")
-            if not isinstance(nombre, str) or not nombre or nombre.startswith("system."):
-                invalido("Indicá una colección válida.")
+        elif codigo in {"q13", "q14", "q15"}:
+            if codigo == "q13":
+                accion = parametros.get("accion")
+                if not isinstance(accion, str) or accion not in {"alta", "modificar", "baja"}:
+                    invalido("Q13 admite accion: alta, modificar o baja.")
+                permitidos = {
+                    "alta": {"accion", "datos"},
+                    "modificar": {"accion", "id_cliente", "datos"},
+                    "baja": {"accion", "id_cliente"},
+                }[accion]
+            else:
+                permitidos = {"pedido"} if codigo == "q14" else {"id_venta"}
+            _validar_parametros(parametros, permitidos)
             db = self._mongo()
             try:
                 with timeout(self.config.db_timeout_ms / 1000):
-                    if nombre not in db.list_collection_names():
-                        raise ErrorDominio("NO_EXISTE", "La colección no existe en esta base.")
-                    if "pipeline" in consulta:
-                        pipeline = consulta["pipeline"]
-                        if not isinstance(pipeline, list):
-                            invalido("pipeline debe ser un array de etapas.")
-                        cursor = db[nombre].aggregate([*pipeline, {"$limit": limite + 1}], maxTimeMS=self.config.db_timeout_ms)
-                    else:
-                        filtro, orden = consulta.get("filtro", {}), consulta.get("orden", {})
-                        proyeccion = consulta.get("proyeccion")
-                        if not isinstance(filtro, dict) or not isinstance(orden, dict) or (proyeccion is not None and not isinstance(proyeccion, dict)):
-                            invalido("filtro, orden y proyeccion deben ser objetos JSON.")
-                        cursor = db[nombre].find(filtro, proyeccion).limit(limite + 1).max_time_ms(self.config.db_timeout_ms)
-                        if orden:
-                            cursor = cursor.sort(list(orden.items()))
-                    with cursor:
-                        filas = list(islice(cursor, limite + 1))
+                    cambios = self._servicio_mongo(db, codigo, parametros)
+                filas, escritura = [cambios], True
             finally:
                 db.client.close()
         else:
-            invalido("Elegí MongoDB o Neo4j.")
+            invalido("Consulta predefinida desconocida. Seleccioná Q01–Q15.")
         return {"resultados": filas[:limite], "cantidad": min(len(filas), limite), "escritura": escritura, "cambios": cambios,
                 "truncado": len(filas) > limite, "duracion_ms": round((perf_counter() - inicio) * 1000, 1)}

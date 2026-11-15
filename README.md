@@ -89,99 +89,56 @@ Los resultados se muestran como tabla o JSON, con duración y cantidad de filas.
 Los objetos anidados se pueden abrir para ver el documento completo, y la
 respuesta se puede exportar a JSON. El atajo **Ctrl/⌘ + Enter** ejecuta la consulta.
 
-### Consulta libre
+### Parámetros y operaciones de negocio
 
-Al cambiar a **Consulta libre**, se carga el filtro, pipeline o Cypher de la
-consulta seleccionada, junto con el motor y sus parámetros. Se puede editar y
-volver a ejecutar. El selector de ejemplos incluye lecturas, inserciones,
-actualizaciones y borrados.
+Las consultas ejecutan las funciones Q01–Q15 del proyecto. El motor se determina
+según la consulta elegida y las fechas se calculan al ejecutarla.
 
-Las fechas de las plantillas Q05, Q06 y Q12 se calculan al cargar la página.
-Q11 muestra el pipeline que define la vista de ingresos mensuales. Las consultas
-predefinidas se ejecutan con sus implementaciones originales y el reloj del momento.
+Se pueden mostrar hasta **500 filas por ejecución**. El límite se aplica después
+de calcular el resultado y no cambia los efectos de las operaciones de negocio.
 
-Se pueden mostrar hasta **500 filas por ejecución**. En las consultas predefinidas,
-el límite se aplica después de calcular el resultado. En las escrituras, limita
-la respuesta que se muestra, no la cantidad de documentos o nodos afectados.
+Para Q13–Q15, completar el JSON de parámetros de la operación seleccionada.
+El código de consulta y el motor no se pueden cambiar desde ese JSON.
 
-#### MongoDB
-
-El editor recibe JSON y admite Extended JSON para valores como fechas y ObjectId.
-Ejemplo de lectura:
+Q13 permite dar de alta un cliente, modificar sus datos permitidos o darlo de
+baja lógica. Ejemplo de modificación:
 
 ```json
 {
-  "coleccion": "productos",
-  "filtro": {"activo": true},
-  "orden": {"nombre": 1}
+  "accion": "modificar",
+  "id_cliente": "C001",
+  "datos": {"email": "cliente@example.test"}
 }
 ```
 
-Para una agregación, usar `pipeline`:
+Para el alta, usar `accion: "alta"` y completar `datos` con nombre, apellido,
+DNI, ciudad, provincia y cobertura. Para una baja, usar `accion: "baja"` e
+`id_cliente`; el servicio establece `activo=false` y conserva la historia.
+
+Q14 recibe un pedido de venta, con identidad estable para los reintentos:
 
 ```json
 {
-  "coleccion": "ventas",
-  "pipeline": [
-    {"$group": {"_id": "$estado", "cantidad": {"$sum": 1}}}
-  ]
+  "pedido": {
+    "id_venta": "UI-V001",
+    "id_cliente": "C001",
+    "id_farmaceutico": "F001",
+    "medio_pago": "Efectivo",
+    "items": [{"id_producto": "PRD001", "cantidad": 1}]
+  }
 }
 ```
 
-Las escrituras directas se indican mediante `operacion`:
-
-- `insertOne`: recibe `documento`.
-- `insertMany`: recibe `documentos`, con hasta 500 objetos por petición.
-- `updateOne` y `updateMany`: reciben `filtro` y `actualizacion`.
-- `replaceOne`: recibe `filtro` y `documento`.
-- `deleteOne` y `deleteMany`: reciben `filtro`.
-
-Las actualizaciones y reemplazos admiten `upsert: true`. En modificaciones y
-borrados se exige un filtro explícito; `{}` selecciona todos los documentos.
-Por ejemplo, para modificar un documento previamente insertado en `pruebas_ui`:
+Q15 recibe la venta pendiente que se debe completar:
 
 ```json
-{
-  "coleccion": "pruebas_ui",
-  "operacion": "updateOne",
-  "filtro": {"_id": "UI-001"},
-  "actualizacion": {"$set": {"nombre": "Actualizado"}}
-}
+{"id_venta": "V011"}
 ```
 
-Para usar los servicios de negocio desde el editor:
-
-- Q13: `operacion: "q13"`, `accion: "alta"`, `"modificar"` o `"baja"`, y los campos
-  `datos` e `id_cliente` según corresponda.
-- Q14: `operacion: "q14"` y `pedido`.
-- Q15: `operacion: "q15"` e `id_venta`.
-
-Las plantillas de la barra lateral muestran la estructura de cada pedido.
-**Las escrituras directas MongoDB no generan eventos outbox.** Q13–Q15 sí mantienen
-las reglas de negocio y generan los eventos necesarios para actualizar el grafo.
-Después de usar esos servicios, presionar **Sincronizar Neo4j** para proyectarlos.
-
-#### Neo4j
-
-El editor recibe Cypher y los parámetros se completan en un objeto JSON separado.
-Por ejemplo:
-
-```cypher
-MATCH (c:Cliente {id: $id_cliente})
-RETURN c.id AS id, c.nombre AS nombre, c.apellido AS apellido
-```
-
-```json
-{"id_cliente": "C001"}
-```
-
-Admite lecturas y escrituras de datos, como `CREATE`, `MERGE`, `SET`, `REMOVE` y
-`DELETE`. Las escrituras se confirman y se muestran sus contadores de cambios.
-Las operaciones directas afectan únicamente al motor seleccionado.
-
-El editor rechaza JavaScript MongoDB, etapas `$out`/`$merge`, procedimientos
-Cypher `CALL`, `LOAD CSV` y comandos administrativos. Sí admite las subconsultas
-`CALL { … }` y `CALL (variables) { … }` utilizadas por Q03.
+Las tres operaciones utilizan los servicios existentes y sus validaciones,
+transacciones y eventos outbox. Después de realizarlas, presionar
+**Sincronizar Neo4j** para actualizar la proyección. Las lecturas siguen
+mostrándose en tabla o JSON y pueden exportarse.
 
 ### Explorar datos
 
@@ -191,8 +148,6 @@ Permite seleccionar una colección o vista MongoDB y revisar:
 - Cantidad de documentos.
 - Índices de las colecciones.
 - Validadores y opciones del esquema.
-
-**Consultar colección** abre una lectura de esa colección en el editor libre.
 
 ### Cargar CSVs
 

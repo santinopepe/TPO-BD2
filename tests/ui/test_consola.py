@@ -1,12 +1,10 @@
 """Contratos HTTP y límites de lectura de la consola local."""
 
 import json
-import os
-from dataclasses import replace
 from datetime import UTC, datetime
 from http.client import HTTPConnection
 from threading import Thread
-from uuid import uuid4
+from unittest.mock import MagicMock
 
 import pytest
 from bson import ObjectId
@@ -14,13 +12,17 @@ from bson import ObjectId
 from farmared.config import Config
 from farmared.errores import ErrorDominio
 from farmared.ui.servidor import crear_servidor
-from farmared.ui.servicio import Consola, _validar_lectura_mongo, serializable
+from farmared.ui.servicio import Consola, serializable
 
 
-@pytest.mark.parametrize("etapa", ["$out", "$merge", "$where", "$function", "$accumulator"])
-def test_rechaza_escrituras_y_javascript_incluso_anidados(etapa):
-    with pytest.raises(ErrorDominio, match=etapa.replace("$", r"\$")):
-        _validar_lectura_mongo({"pipeline": [{"$lookup": {"pipeline": [{etapa: "destino"}]}}]})
+@pytest.mark.parametrize("operacion", ["insertOne", "insertMany", "updateOne", "updateMany",
+                                     "replaceOne", "deleteOne", "deleteMany", "find", "aggregate"])
+def test_rechaza_operaciones_mongo_libres_antes_de_conectar(monkeypatch, operacion):
+    consola = Consola(Config())
+    monkeypatch.setattr(consola, "_mongo", lambda: pytest.fail("No debe conectar"))
+    datos = {"coleccion": "clientes", "operacion": operacion, "filtro": {}}
+    with pytest.raises(ErrorDominio, match="Solo se admiten"):
+        consola.consulta({"motor": "mongo", "texto": json.dumps(datos)})
 
 
 @pytest.mark.parametrize("limite", [0, 501, True, "100", -1])
@@ -31,10 +33,59 @@ def test_limite_invalido_no_conecta(monkeypatch, limite):
         consola.consulta({"limite": limite})
 
 
-@pytest.mark.parametrize("consulta", ["CALL db.labels()", "LOAD CSV FROM 'file:///a.csv' AS a RETURN a", "PROFILE RETURN 1"])
-def test_cypher_no_permite_procedimientos_ni_cargas(consulta):
-    with pytest.raises(ErrorDominio):
+@pytest.mark.parametrize("consulta", ["RETURN 1", "CREATE (:Cliente {id:'C1'})",
+                                    "MATCH (n) SET n.activo=false", "MATCH (n) DETACH DELETE n"])
+def test_rechaza_cypher_libre_antes_de_conectar(monkeypatch, consulta):
+    monkeypatch.setattr("farmared.ui.servicio.obtener_neo4j", lambda _: pytest.fail("No debe conectar"))
+    with pytest.raises(ErrorDominio, match="Solo se admiten"):
         Consola(Config()).consulta({"motor": "neo4j", "texto": consulta})
+
+
+@pytest.mark.parametrize("solicitud", [
+    {}, {"consulta": "q99"}, {"consulta": ["q01"]},
+    {"consulta": "q01", "texto": "DELETE"},
+    {"consulta": "q03", "parametros": {}},
+    {"consulta": "q01", "parametros": {"pipeline": [{"$out": "clientes"}]}},
+    {"consulta": "q13", "parametros": {"accion": "deleteMany"}},
+    {"consulta": "q13", "parametros": {"accion": "baja", "id_cliente": "C1", "coleccion": "ventas"}},
+    {"consulta": "q14", "parametros": {"pedido": {}, "operacion": "deleteMany"}},
+])
+def test_consulta_o_parametros_no_permitidos_no_conectan(monkeypatch, solicitud):
+    consola = Consola(Config())
+    monkeypatch.setattr(consola, "_mongo", lambda: pytest.fail("No debe conectar"))
+    monkeypatch.setattr("farmared.ui.servicio.obtener_neo4j", lambda _: pytest.fail("No debe conectar"))
+    with pytest.raises(ErrorDominio):
+        consola.consulta(solicitud)
+
+
+@pytest.mark.parametrize("codigo,parametros,funcion,argumentos", [
+    ("q13", {"accion": "alta", "datos": {"nombre": "Ana"}}, "q13_alta", [{"nombre": "Ana"}]),
+    ("q13", {"accion": "modificar", "id_cliente": "C1", "datos": {"email": None}},
+     "q13_modificar", ["C1", {"email": None}]),
+    ("q13", {"accion": "baja", "id_cliente": "C1"}, "q13_baja", ["C1"]),
+    ("q14", {"pedido": {"id_venta": "V1"}}, "q14_registrar_venta", [{"id_venta": "V1"}]),
+    ("q15", {"id_venta": "V1"}, "q15_actualizar_stock", ["V1"]),
+])
+def test_servicios_guardados_delegan_y_cierran_conexion(monkeypatch, codigo, parametros, funcion, argumentos):
+    from importlib import import_module
+    from farmared.clock import SystemClock
+
+    consola = Consola(Config())
+    db = MagicMock()
+    reloj = SystemClock()
+    resultado = {"documento": {"_id": "C1"}, "eventos": ["E1"], "reutilizada": False}
+    servicio = MagicMock(return_value=resultado)
+    monkeypatch.setattr(consola, "_mongo", lambda: db)
+    monkeypatch.setattr("farmared.ui.servicio.SystemClock", lambda: reloj)
+    monkeypatch.setattr(import_module(f"farmared.consultas.{codigo}"), funcion, servicio)
+    salida = consola.consulta({"consulta": codigo, "parametros": parametros})
+    if codigo == "q13":
+        servicio.assert_called_once_with(db, *argumentos, clock=reloj)
+    else:
+        servicio.assert_called_once_with(db, *argumentos, reloj)
+    assert salida["resultados"] == [{**resultado, "proyeccion": "pendiente_sync"}]
+    assert salida["escritura"] and salida["cantidad"] == 1 and not salida["truncado"]
+    db.client.close.assert_called_once()
 
 
 def test_serializa_fechas_bson_y_valores_anidados():
@@ -55,8 +106,7 @@ def test_un_motor_caido_no_oculta_al_otro(monkeypatch):
 
 
 @pytest.fixture
-def http(monkeypatch):
-    monkeypatch.setattr(Consola, "consulta", lambda self, datos: {"resultados": [{"ok": True}]})
+def http():
     servidor = crear_servidor(Config(), 0)
     hilo = Thread(target=servidor.serve_forever, daemon=True)
     hilo.start()
@@ -87,11 +137,26 @@ def test_http_config_y_assets_sin_credenciales(http):
         assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
 
 
-def test_http_consulta_json(http):
+def test_http_consulta_json(http, monkeypatch):
+    monkeypatch.setattr(Consola, "consulta", lambda self, datos: {"resultados": [{"ok": True}]})
     status, _, cuerpo = http("/api/consulta", metodo="POST", datos='{"consulta":"q01"}',
                            headers={"Content-Type": "application/json"})
     assert status == 200
     assert json.loads(cuerpo) == {"resultados": [{"ok": True}]}
+
+
+@pytest.mark.parametrize("datos", [
+    {"motor": "mongo", "texto": '{"coleccion":"clientes","operacion":"deleteMany","filtro":{}}'},
+    {"motor": "neo4j", "texto": "MATCH (n) DETACH DELETE n"},
+    {"consulta": "q01", "texto": '{"pipeline":[{"$out":"clientes"}]}'},
+])
+def test_http_rechaza_consultas_libres_aunque_no_se_use_la_interfaz(http, monkeypatch, datos):
+    monkeypatch.setattr(Consola, "_mongo", lambda _: pytest.fail("No debe conectar"))
+    monkeypatch.setattr("farmared.ui.servicio.obtener_neo4j", lambda _: pytest.fail("No debe conectar"))
+    status, _, cuerpo = http("/api/consulta", metodo="POST", datos=json.dumps(datos),
+                            headers={"Content-Type": "application/json"})
+    assert status == 400
+    assert json.loads(cuerpo)["codigo"] == "VALIDACION"
 
 
 @pytest.mark.parametrize("headers", [{"Host": "evil.example"}, {"Origin": "https://evil.example"}])
@@ -143,80 +208,17 @@ def test_http_csv_admite_cuerpos_mayores_que_una_consulta(http):
     assert http("/api/consulta", metodo="POST", datos=cuerpo, headers=headers)[0] == 413
 
 
-@pytest.mark.skipif(os.getenv("FARMARED_TEST_UI") != "1", reason="Activar FARMARED_TEST_UI=1 con los motores disponibles.")
-def test_consultas_reales_exploracion_y_escrituras():
-    from farmared.conexiones import obtener_mongo
-    config = replace(Config.from_env(), mongo_db="farmared_test_ui_" + uuid4().hex)
-    db = obtener_mongo(config)
-    consola = Consola(config)
-    try:
-        db.productos.insert_many([{"_id": str(i), "nombre": f"Producto {i}", "activo": True} for i in range(3)])
-        db.productos.create_index("nombre")
-        for consulta in [
-            {"consulta": "q01", "limite": 2},
-            {"motor": "mongo", "texto": '{"coleccion":"productos","filtro":{"activo":true}}', "limite": 2},
-            {"motor": "mongo", "texto": '{"coleccion":"productos","pipeline":[{"$match":{"activo":true}}]}', "limite": 2},
-        ]:
-            resultado = consola.consulta(consulta)
-            assert resultado["cantidad"] == 2 and resultado["truncado"]
-        documentos = consola.documentos("productos", pagina=1, limite=2)
-        assert documentos["total"] == 3 and len(documentos["resultados"]) == 1
-        assert len(documentos["indices"]) == 2
-        assert consola.consulta({"motor": "neo4j", "texto": "RETURN $n AS valor", "parametros": {"n": 7}})["resultados"] == [{"valor": 7}]
-        q03 = next(q for q in consola.configuracion()["consultas"] if q["id"] == "q03")
-        assert consola.consulta({"motor": "neo4j", "texto": q03["texto"], "parametros": {"id_cliente": "ui-inexistente"}})["resultados"] == []
-        assert consola.consulta({"motor": "neo4j", "texto": "UNWIND range(1,10) AS n RETURN n", "limite": 2})["truncado"]
-        plantilla = next(q for q in consola.configuracion()["consultas"] if q["id"] == "q01")
-        assert consola.consulta({"motor": "mongo", "texto": plantilla["texto"]})["resultados"] == consola.consulta({"consulta": "q01"})["resultados"]
-        def mongo(datos):
-            return consola.consulta({"motor": "mongo", "texto": json.dumps(datos)})
-        for datos, esperado in [
-            ({"operacion": "insertOne", "documento": {"_id": "a", "nombre": "A"}}, {"insertados": 1}),
-            ({"operacion": "insertMany", "documentos": [{"_id": "b"}, {"_id": "c"}]}, {"insertados": 2}),
-            ({"operacion": "updateOne", "filtro": {"_id": "a"}, "actualizacion": {"$set": {"nombre": "B"}}}, {"modificados": 1}),
-            ({"operacion": "updateMany", "filtro": {}, "actualizacion": {"$set": {"activo": True}}}, {"modificados": 3}),
-            ({"operacion": "replaceOne", "filtro": {"_id": "a"}, "documento": {"nombre": "C"}}, {"modificados": 1}),
-            ({"operacion": "deleteOne", "filtro": {"_id": "a"}}, {"eliminados": 1}),
-            ({"operacion": "deleteMany", "filtro": {}}, {"eliminados": 2}),
-        ]:
-            resultado = mongo({"coleccion": "pruebas", **datos})
-            assert resultado["escritura"]
-            assert all(resultado["cambios"][k] == v for k, v in esperado.items())
-        for operacion in ["updateOne", "deleteMany"]:
-            with pytest.raises(ErrorDominio, match="filtro"):
-                mongo({"coleccion": "productos", "operacion": operacion})
-        plantilla = next(q for q in consola.configuracion()["consultas"] if q["id"] == "q13")
-        cliente = mongo(json.loads(plantilla["texto"]))["cambios"]
-        assert cliente["eventos"] and db.outbox.count_documents({}) == 1
-        id_cliente = cliente["documento"]["_id"]
-        assert mongo({"operacion": "q13", "accion": "modificar", "id_cliente": id_cliente, "datos": {"email": "ui@example.com"}})["escritura"]
-        assert mongo({"operacion": "q13", "accion": "baja", "id_cliente": id_cliente})["cambios"]["documento"]["activo"] is False
-        assert db.outbox.count_documents({}) == 3
-        token = uuid4().hex
-        try:
-            resultado = consola.consulta({"motor": "neo4j", "texto": "UNWIND range(1,5) AS n CREATE (:FarmaRedUITest {token:$token, n:n}) RETURN n", "parametros": {"token": token}, "limite": 2})
-            assert resultado["escritura"] and resultado["truncado"]
-            assert resultado["cambios"]["nodes_created"] == 5
-            assert consola.consulta({"motor": "neo4j", "texto": "MATCH (n:FarmaRedUITest {token:$token}) RETURN count(n) AS cantidad", "parametros": {"token": token}})["resultados"] == [{"cantidad": 5}]
-        finally:
-            consola.consulta({"motor": "neo4j", "texto": "MATCH (n:FarmaRedUITest {token:$token}) DETACH DELETE n", "parametros": {"token": token}})
-        assert db.productos.count_documents({}) == 3
-        assert consola.estado()["mongo"]["estado"] == "listo"
-        assert consola.estado()["neo4j"]["estado"] == "listo"
-    finally:
-        db.client.drop_database(config.mongo_db)
-        db.client.close()
-
-
-def test_plantillas_sin_conexion_y_fechas_extended_json(monkeypatch):
+def test_catalogo_sin_conexion_contiene_solo_consultas_y_parametros(monkeypatch):
     monkeypatch.setattr("farmared.ui.servicio.obtener_mongo", lambda _: pytest.fail("No debe conectar"))
     catalogo = Consola(Config()).configuracion()["consultas"]
+    assert {q["id"] for q in catalogo} == {f"q{i:02}" for i in range(1, 16)}
     assert len(catalogo) == 15
-    from farmared.consultas.q03 import CYPHER
+    assert all("texto" not in q for q in catalogo)
     q03 = next(q for q in catalogo if q["id"] == "q03")
-    assert q03["texto"] == CYPHER.strip() and q03["parametros"] == {"id_cliente": ""}
-    q05 = next(q for q in catalogo if q["id"] == "q05")
-    assert '"$date"' in q05["texto"]
-    q11 = next(q for q in catalogo if q["id"] == "q11")
-    assert json.loads(q11["texto"])["coleccion"] == "ventas"
-    assert all(q["escritura"] for q in catalogo if q["id"] in {"q13", "q14", "q15"})
+    assert q03["parametro"] == "id_cliente" and q03["parametros"] == {"id_cliente": ""}
+    assert all(q["escritura"] == (q["id"] in {"q13", "q14", "q15"}) for q in catalogo)
+    q13 = next(q for q in catalogo if q["id"] == "q13")
+    assert q13["parametros"]["accion"] == "alta" and "operacion" not in q13["parametros"]
+    q13["parametros"]["datos"]["nombre"] = "Modificado"
+    nuevo = Consola(Config()).configuracion()["consultas"]
+    assert next(q for q in nuevo if q["id"] == "q13")["parametros"]["datos"]["nombre"] == "Ana"
